@@ -16,7 +16,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
@@ -66,9 +66,12 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       AETHER_TAG: ${{ needs.check.outputs.aether_tag }}
       AGH_VER: ${{ needs.check.outputs.agh_ver }}
+      DISABLED_SVCS: 'adguardhome sing-box miniupnpd relayd watchcat nlbwmon etherwake ttyd ddns wifi_schedule banip zerotier autoreboot'
     steps:
       - name: Checkout build configuration
         uses: actions/checkout@v4
@@ -95,7 +98,7 @@ jobs:
             squashfs-tools subversion swig texinfo u-boot-tools unzip vim wget xmlto \
             xxd zlib1g-dev zstd file
 
-      - name: Clone chasey-dev/immortalwrt-mt798x-rebase (25.12) & luci-theme-aether
+      - name: Clone chasey-dev/immortalwrt-mt798x-rebase (25.12), luci-theme-aether & apply audit patches
         run: |
           git clone --depth=1 -b 25.12 https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git openwrt
           cd openwrt
@@ -111,23 +114,132 @@ jobs:
           mkdir -p package/custom
           git clone --depth=1 --branch "${AETHER_TAG}" https://github.com/mindwolf80/luci-theme-aether.git package/custom/luci-theme-aether
 
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1. Prevent rpcd SIGSEGV when Aether calls ubus iwinfo.survey on mt_wifi (mtk_ops.survey == NULL)
+          iw_p = Path("package/network/utils/iwinfo/src/iwinfo_mtk.c")
+          iw_txt = iw_p.read_text(encoding="utf-8")
+          stub_anchor = "const struct iwinfo_ops mtk_ops = {"
+          ops_anchor = "\t.freqlist         = mtk_get_freqlist,\n\t.close            = mtk_close,"
+          assert stub_anchor in iw_txt and ops_anchor in iw_txt
+          iw_txt = iw_txt.replace(
+              stub_anchor,
+              "static int mtk_get_survey(const char *dev, char *buf, int *len)\n{\n\t*len = 0;\n\treturn -1;\n}\n\n" + stub_anchor,
+              1,
+          ).replace(
+              ops_anchor,
+              "\t.freqlist         = mtk_get_freqlist,\n\t.survey           = mtk_get_survey,\n\t.close            = mtk_close,",
+              1,
+          )
+          iw_p.write_text(iw_txt, encoding="utf-8")
+
+          # 2. Prevent Aether rt.js 120s auto-scan from freezing single-threaded rpcd for 5s on MTK SiteSurvey
+          rt_p = Path("package/custom/luci-theme-aether/htdocs/luci-static/resources/view/aether/rt.js")
+          rt_txt = rt_p.read_text(encoding="utf-8")
+          scan_anchor = "\t\t\tconst found = await safe(callScan(ap.dev), []), t = now();"
+          assert scan_anchor in rt_txt
+          rt_txt = rt_txt.replace(
+              scan_anchor,
+              "\t\t\tif (ap.dev && /^ra/.test(ap.dev)) { scanning = false; return; }\n" + scan_anchor,
+              1,
+          )
+          rt_p.write_text(rt_txt, encoding="utf-8")
+
+          # 3. Enable ETSI-compliant DFS for DE + HE160 on 5GHz and skip 10-min weather radar channels (120/124/128)
+          dat_p = Path("package/mtk/drivers/wifi-profile/files/mt7981/mt7981.dbdc.b1.dat")
+          dat_txt = dat_p.read_text(encoding="utf-8")
+          for old, new in [
+              ("DfsEnable=0\n", "DfsEnable=1\n"),
+              ("RDRegion=\n", "RDRegion=CE\n"),
+              ("AutoChannelSkipList=\n", "AutoChannelSkipList=120;124;128\n"),
+          ]:
+              assert old in dat_txt, f"Missing {old!r} in {dat_p}"
+              dat_txt = dat_txt.replace(old, new, 1)
+          dat_p.write_text(dat_txt, encoding="utf-8")
+
+          # 4. Wire native prepare_rootfs arg 3 ($(DISABLED_SERVICES)) for build-time static service disablement
+          for rel, old, new in [
+              ("package/Makefile", "$(call prepare_rootfs,$(TARGET_DIR),$(TOPDIR)/files)", "$(call prepare_rootfs,$(TARGET_DIR),$(TOPDIR)/files,$(DISABLED_SERVICES))"),
+              ("include/image.mk", "$(call prepare_rootfs,$(mkfs_cur_target_dir),$(TOPDIR)/files)", "$(call prepare_rootfs,$(mkfs_cur_target_dir),$(TOPDIR)/files,$(DISABLED_SERVICES))"),
+          ]:
+              p = Path(rel)
+              t = p.read_text(encoding="utf-8")
+              assert old in t, f"Missing {old!r} in {rel}"
+              p.write_text(t.replace(old, new, 1), encoding="utf-8")
+
+          print("All 4 audit patches applied and verified cleanly.")
+          PY
+
       - name: Update and install feeds
         working-directory: openwrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config for nokia_ea0326gmp (mediatek/filogic, chasey-dev)
+      - name: Generate & strictly verify .config for nokia_ea0326gmp (mediatek/filogic, chasey-dev)
         working-directory: openwrt
         run: |
-          grep -vE '^(CONFIG_TARGET_MULTI_PROFILE|CONFIG_TARGET_ALL_PROFILES|CONFIG_TARGET_PER_DEVICE_ROOTFS|CONFIG_TARGET_DEVICE_|CONFIG_TARGET_mediatek|CONFIG_PACKAGE_luci-theme-bootstrap-mod|CONFIG_PACKAGE_luci-app-eqos-mtk|CONFIG_PACKAGE_luci-i18n-eqos-mtk|CONFIG_PACKAGE_kmod-ata-core|CONFIG_PACKAGE_kmod-scsi-core|CONFIG_PACKAGE_blockd)' \
+          set -euo pipefail
+          grep -vE '^(CONFIG_TARGET_MULTI_PROFILE|CONFIG_TARGET_ALL_PROFILES|CONFIG_TARGET_PER_DEVICE_ROOTFS|CONFIG_TARGET_DEVICE_|CONFIG_TARGET_mediatek|CONFIG_PACKAGE_luci-theme-bootstrap-mod|CONFIG_PACKAGE_mtkhqos_util|CONFIG_PACKAGE_luci-app-eqos-mtk|CONFIG_PACKAGE_luci-i18n-eqos-mtk|CONFIG_PACKAGE_kmod-ata-core|CONFIG_PACKAGE_kmod-scsi-core|CONFIG_PACKAGE_blockd|CONFIG_PACKAGE_openssh-keygen|CONFIG_PACKAGE_libfido2|CONFIG_PACKAGE_libcbor|CONFIG_PACKAGE_libevdev|CONFIG_PACKAGE_libudev-zero|CONFIG_PACKAGE_kmod-fs-vfat|CONFIG_PACKAGE_kmod-fs-autofs4|CONFIG_PACKAGE_kmod-nls-)' \
             defconfig/mt7981-ax3000.config > .config
           tr -d '\r' < ../config/ea0326gmp.config >> .config
           make defconfig
-          echo "=== Verified key config flags ==="
-          grep -E '^(CONFIG_TARGET_mediatek_filogic_DEVICE_nokia_ea0326gmp|CONFIG_EXTRA_IMAGE_NAME|CONFIG_LUCI_LANG_|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_mtwifi-cfg-ucode|CONFIG_PACKAGE_luci-app-mtwifi-cfg|CONFIG_PACKAGE_luci-app-turboacc-mtk|CONFIG_PACKAGE_luci-theme-aether|CONFIG_PACKAGE_luci-theme-argon|CONFIG_PACKAGE_luci-ssl|CONFIG_PACKAGE_relayd|CONFIG_PACKAGE_luci-proto-relay|CONFIG_PACKAGE_zram-swap|CONFIG_PACKAGE_kmod-wireguard|CONFIG_PACKAGE_wireguard-tools|CONFIG_PACKAGE_luci-proto-wireguard|CONFIG_PACKAGE_sing-box-tiny|CONFIG_PACKAGE_zerotier|CONFIG_PACKAGE_luci-app-zerotier|CONFIG_PACKAGE_luci-app-travelmate|CONFIG_PACKAGE_luci-app-upnp|CONFIG_PACKAGE_luci-app-mwan3|CONFIG_PACKAGE_luci-app-wifischedule|CONFIG_PACKAGE_luci-app-watchcat|CONFIG_PACKAGE_luci-app-nlbwmon|CONFIG_PACKAGE_luci-app-wol|CONFIG_PACKAGE_luci-app-ttyd|CONFIG_PACKAGE_luci-app-sqm|CONFIG_PACKAGE_luci-app-ddns|CONFIG_PACKAGE_ddns-scripts-cloudflare|CONFIG_PACKAGE_luci-app-banip|CONFIG_PACKAGE_luci-app-irqbalance|CONFIG_PACKAGE_luci-app-autoreboot)=' .config
 
-      - name: Prepare overlay files, Aether apk feed key, and pre-staged AdGuardHome (disabled by default)
+          REQUIRED_SYMS="
+            CONFIG_TARGET_mediatek_filogic_DEVICE_nokia_ea0326gmp
+            CONFIG_PACKAGE_kmod-mt_wifi
+            CONFIG_PACKAGE_iwinfo-ucode
+            CONFIG_PACKAGE_mtwifi-cfg-ucode
+            CONFIG_PACKAGE_luci-app-mtwifi-cfg
+            CONFIG_PACKAGE_luci-app-turboacc-mtk
+            CONFIG_PACKAGE_luci-theme-aether
+            CONFIG_PACKAGE_luci-theme-argon
+            CONFIG_PACKAGE_luci-ssl-openssl
+            CONFIG_PACKAGE_relayd
+            CONFIG_PACKAGE_luci-proto-relay
+            CONFIG_PACKAGE_zram-swap
+            CONFIG_PACKAGE_kmod-wireguard
+            CONFIG_PACKAGE_wireguard-tools
+            CONFIG_PACKAGE_luci-proto-wireguard
+            CONFIG_PACKAGE_sing-box-tiny
+            CONFIG_PACKAGE_zerotier
+            CONFIG_PACKAGE_luci-app-zerotier
+            CONFIG_PACKAGE_luci-app-upnp
+            CONFIG_PACKAGE_luci-app-watchcat
+            CONFIG_PACKAGE_luci-app-nlbwmon
+            CONFIG_PACKAGE_luci-app-wol
+            CONFIG_PACKAGE_luci-app-ttyd
+            CONFIG_PACKAGE_luci-app-ddns
+            CONFIG_PACKAGE_ddns-scripts-cloudflare
+            CONFIG_PACKAGE_luci-app-banip
+            CONFIG_PACKAGE_luci-app-wifischedule
+            CONFIG_PACKAGE_luci-app-autoreboot
+          "
+          for sym in $REQUIRED_SYMS; do
+            grep -qx "${sym}=y" .config || { echo "FAIL: Required symbol ${sym}=y was dropped by make defconfig!" >&2; exit 1; }
+          done
+
+          FORBIDDEN_SYMS="
+            CONFIG_PACKAGE_iwinfo
+            CONFIG_PACKAGE_mtkhqos_util
+            CONFIG_PACKAGE_default-settings-chn
+            CONFIG_PACKAGE_luci-app-travelmate
+            CONFIG_PACKAGE_luci-app-mwan3
+            CONFIG_PACKAGE_luci-app-sqm
+            CONFIG_PACKAGE_luci-app-irqbalance
+            CONFIG_PACKAGE_iptables-nft
+            CONFIG_PACKAGE_ipset
+          "
+          for sym in $FORBIDDEN_SYMS; do
+            if grep -qx "${sym}=y" .config; then
+              echo "FAIL: Forbidden/conflicting symbol ${sym}=y is unexpectedly enabled!" >&2
+              exit 1
+            fi
+          done
+          echo "All required & forbidden Kconfig assertions PASSED."
+
+      - name: Prepare overlay files, tag-pinned Aether key, and pre-staged AdGuardHome (disabled by default)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WIFI_DEFAULT_KEY: ${{ secrets.WIFI_PASSWORD_EA0326GMP || 'EA0326GMP-R' }}
@@ -135,8 +247,8 @@ jobs:
         run: |
           mkdir -p openwrt/files/usr/bin openwrt/files/etc/apk/keys openwrt/files/etc/apk/repositories.d
           cp -a files-ea0326gmp/. openwrt/files/
-          curl -fsSL https://raw.githubusercontent.com/mindwolf80/luci-theme-aether/main/feed/aether-feed.pem \
-            -o openwrt/files/etc/apk/keys/aether-feed.pem
+          cp -f openwrt/package/custom/luci-theme-aether/feed/aether-feed.pem \
+            openwrt/files/etc/apk/keys/aether-feed.pem
           echo "https://mindwolf80.github.io/luci-theme-aether/packages.adb" \
             > openwrt/files/etc/apk/repositories.d/customfeeds.list
 
@@ -148,7 +260,8 @@ jobs:
           chmod 0644 openwrt/files/etc/config/adguardhome \
                      openwrt/files/lib/upgrade/keep.d/custom-defaults \
                      openwrt/files/etc/apk/keys/aether-feed.pem \
-                     openwrt/files/etc/apk/repositories.d/customfeeds.list \
+                     openwrt/files/etc/apk/repositories.d/customfeeds.list
+          chmod 0600 openwrt/files/etc/config/wireless \
                      openwrt/files/usr/share/adguardhome/adguardhome.default.yaml
 
           python3 - <<'PY'
@@ -156,10 +269,12 @@ jobs:
           from pathlib import Path
 
           wifi_key = os.environ["WIFI_DEFAULT_KEY"]
-          uci_p = Path("openwrt/files/etc/uci-defaults/zz-custom-defaults")
-          uci_txt = uci_p.read_text(encoding="utf-8")
-          assert "__WIFI_DEFAULT_KEY__" in uci_txt
-          uci_p.write_text(uci_txt.replace("__WIFI_DEFAULT_KEY__", wifi_key), encoding="utf-8")
+          assert 8 <= len(wifi_key) <= 63, "WPA passphrase must be 8..63 chars"
+          assert "'" not in wifi_key and "\n" not in wifi_key and "\r" not in wifi_key, "Invalid character in WIFI_DEFAULT_KEY"
+          wifi_p = Path("openwrt/files/etc/config/wireless")
+          wifi_txt = wifi_p.read_text(encoding="utf-8")
+          assert "__WIFI_DEFAULT_KEY__" in wifi_txt
+          wifi_p.write_text(wifi_txt.replace("__WIFI_DEFAULT_KEY__", wifi_key), encoding="utf-8")
 
           pw = os.environ["ADGUARD_DEFAULT_PW"].encode("utf-8")
           h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b"2a")).decode()
@@ -168,7 +283,7 @@ jobs:
           agh_txt = agh_p.read_text(encoding="utf-8")
           assert "__ADGUARD_BCRYPT_HASH__" in agh_txt
           agh_p.write_text(agh_txt.replace("__ADGUARD_BCRYPT_HASH__", h), encoding="utf-8")
-          print("Injected Wi-Fi default key & verified AdGuardHome bcrypt hash:", h[:10] + "...")
+          print("Injected validated Wi-Fi key & verified AdGuardHome bcrypt hash:", h[:10] + "...")
           PY
 
           TMPDIR=$(mktemp -d)
@@ -205,12 +320,15 @@ jobs:
             [ "$perm" = "755" ] || { echo "FAIL: $f mode is $perm (expected 755)" >&2; exit 1; }
           done
 
+          [ "$(stat -c '%a' openwrt/files/etc/config/wireless)" = "600" ]
+          [ "$(stat -c '%a' openwrt/files/usr/share/adguardhome/adguardhome.default.yaml)" = "600" ]
+
           QEMU_ARM64=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
           file openwrt/files/usr/bin/AdGuardHome | grep -q 'ARM aarch64'
           AGH_TMP=$(mktemp -d)
           cp openwrt/files/usr/share/adguardhome/adguardhome.default.yaml "$AGH_TMP/agh.yaml"
           ! grep -q '__ADGUARD_BCRYPT_HASH__' "$AGH_TMP/agh.yaml"
-          ! grep -q '__WIFI_DEFAULT_KEY__' openwrt/files/etc/uci-defaults/zz-custom-defaults
+          ! grep -q '__WIFI_DEFAULT_KEY__' openwrt/files/etc/config/wireless
           "$QEMU_ARM64" openwrt/files/usr/bin/AdGuardHome --check-config -c "$AGH_TMP/agh.yaml" -w "$AGH_TMP"
           rm -rf "$AGH_TMP"
           echo "Gate A PASSED."
@@ -221,11 +339,12 @@ jobs:
           make download -j8 || make download -j4
           find dl -size -1024c -exec ls -l {} \; -delete
 
-      - name: Compile firmware (EXTRA_IMAGE_NAME=chasey-dev)
+      - name: Compile firmware (EXTRA_IMAGE_NAME=chasey-dev, static DISABLED_SERVICES)
         working-directory: openwrt
         run: |
           echo "Building with $(nproc) threads..."
-          make -j$(nproc) EXTRA_IMAGE_NAME="chasey-dev" || make -j1 V=s EXTRA_IMAGE_NAME="chasey-dev"
+          make -j$(nproc) EXTRA_IMAGE_NAME="chasey-dev" DISABLED_SERVICES="${DISABLED_SVCS}" \
+            || make -j1 V=s EXTRA_IMAGE_NAME="chasey-dev" DISABLED_SERVICES="${DISABLED_SVCS}"
 
       - name: Collect firmware outputs
         run: |
@@ -240,7 +359,7 @@ jobs:
           ls -lh
           cat sha256sums-ea0326gmp-chasey-dev.txt
 
-      - name: "[Gate B] Post-build FIT/SquashFS audit, UBI ceiling, and artifact hygiene"
+      - name: "[Gate B] Post-build FIT/SquashFS audit, static rc.d check, UBI ceiling, and artifact hygiene"
         run: |
           set -euo pipefail
           IMG_FILE=$(ls -1 release_out/*-squashfs-sysupgrade.itb | head -n1)
@@ -255,12 +374,23 @@ jobs:
           dumpimage -T flat_dt -p "${ROOTFS_POS:-2}" -o "$CHK_DIR/root.sqfs" "$IMG_FILE"
           unsquashfs -ll "$CHK_DIR/root.sqfs" > "$CHK_DIR/sqfs_list.txt"
 
+          for svc in $DISABLED_SVCS; do
+            if grep -qE "squashfs-root/etc/rc\.d/S[0-9]+${svc}$" "$CHK_DIR/sqfs_list.txt"; then
+              echo "FAIL: Optional service '${svc}' is unexpectedly enabled in /etc/rc.d/S*!" >&2
+              exit 1
+            fi
+          done
+
+          grep -qE '^-rw------- .* squashfs-root/etc/config/wireless$' "$CHK_DIR/sqfs_list.txt"
           grep -qE '^-rwxr-xr-x .* squashfs-root/etc/uci-defaults/zz-custom-defaults$' "$CHK_DIR/sqfs_list.txt"
           grep -qE '^-rw-r--r-- .* squashfs-root/lib/upgrade/keep\.d/custom-defaults$' "$CHK_DIR/sqfs_list.txt"
+          grep -qE '^-rw------- .* squashfs-root/usr/share/adguardhome/adguardhome\.default\.yaml$' "$CHK_DIR/sqfs_list.txt"
           grep -q 'squashfs-root/www/luci-static/aether/' "$CHK_DIR/sqfs_list.txt"
           grep -q 'squashfs-root/www/luci-static/argon/' "$CHK_DIR/sqfs_list.txt"
           grep -q 'squashfs-root/lib/wifi/mtwifi.uc$' "$CHK_DIR/sqfs_list.txt"
           grep -q 'mt_wifi\.ko$' "$CHK_DIR/sqfs_list.txt"
+          ! grep -q 'squashfs-root/usr/sbin/ipset$' "$CHK_DIR/sqfs_list.txt"
+          ! grep -q 'squashfs-root/usr/sbin/xtables-nft-multi$' "$CHK_DIR/sqfs_list.txt"
           rm -rf "$CHK_DIR"
 
           DUP_HASHES=$(sha256sum release_out/* | grep -v 'sha256sums' | awk '{print $1}' | sort | uniq -d)
@@ -288,15 +418,20 @@ jobs:
           ## Nokia EA0326GMP (NAND 118.5MB UBI, 256MB RAM) — ImmortalWrt 25.12 \`chasey-dev\` (\`mt_wifi\`)
 
           - **Source**: \`chasey-dev/immortalwrt-mt798x-rebase\` (\`25.12\` @ \`${SOURCE_SHA}\`, Linux 6.12, \`mt_wifi 7.6.7.3\` + \`mtwifi-cfg-ucode\` + \`mt7981-fw-20260601\`)
-          - **Security**: Includes \`uhttpd 2026-11-05~93b05e0b\` (GHSA-788h-w5m4-j5xv RCE fixed), \`mt_wifi\` SAEnguine/SAE/OWE/PMF patch series (\`042\`–\`064\`), Wi-Fi 7 5GHz oversized Supported Channels IE fix (\`040\`), and \`dropbear\` CVE-2026-146431 fix
-          - **Repeater Stability**: MediaTek HNAT (\`turboacc.config.fastpath=disabled\`) and \`fw4\` flow offloading disabled by default to prevent \`relayd\` wireless repeater stalls; \`zram-swap\` enabled for 256MB RAM
-          - **Themes**: Default **\`luci-theme-aether\`** (\`${AETHER_TAG}\`) + signed apk feed; also included **\`luci-theme-argon\`** (integrated \`argon-config\`)
+          - **4-Agent Audit Fixes Applied**:
+            - Patched \`iwinfo_mtk.c\` (\`.survey\` stub) & \`Aether rt.js\` (skip blocking \`SiteSurvey\`) to prevent \`rpcd\` SIGSEGV / 5s freeze on \`mt_wifi\`
+            - Pre-staged \`/etc/config/wireless\` (\`0600\`) to eliminate \`10-mtwifi-detect\` first-boot race; ETSI DFS enabled (\`DfsEnable=1\`, \`RDRegion=CE\`, skip weather radar \`120;124;128\`, ch \`36\` \`HE160\`)
+            - \`AdGuardHome\` \`ratelimit: 0\` & \`http.address: 0.0.0.0:3000\` (pre-staged disabled; zero RAM overhead until enabled)
+            - Pure \`fw4\` (\`nftables\`) with zero \`iptables-nft\`/\`ipset\`, \`default-settings-chn\` & \`mtkhqos_util\` removed, all optional services statically disabled in rootfs (\`Gate B\` verified)
+          - **Security**: Includes \`uhttpd 2026-11-05~93b05e0b\` (GHSA-788h-w5m4-j5xv RCE fixed, HTTPS port 443 enabled via \`luci-ssl-openssl\`), \`mt_wifi\` SAEnguine/SAE/OWE/PMF patch series (\`042\`–\`064\`), Wi-Fi 7 5GHz IE fix (\`040\`), and \`dropbear\` CVE-2026-146431 fix
+          - **Repeater Stability**: MediaTek HNAT (\`turboacc.config.fastpath=disabled\`) and \`fw4\` flow offloading disabled by default to prevent \`relayd\` wireless repeater stalls; \`mtk-smp\` + \`zram-swap\` enabled for 256MB RAM
+          - **Themes**: Default **\`luci-theme-aether\`** (\`${AETHER_TAG}\`, tag-pinned feed key); also included **\`luci-theme-argon\`** (integrated \`argon-config\`)
           - **Defaults (fresh flash, preserved across \`sysupgrade\`)**:
             - LAN IP: \`192.168.8.1\` | Hostname: \`EA0326GMP\` | Language: \`auto\` (15 languages) | Timezone: \`Europe/Berlin\` | Wi-Fi Country: \`DE\`
-            - Wi-Fi: \`ea0326gmp_2.4GHz\` (\`HE20\`) / \`ea0326gmp_5GHz\` (\`HE160\`), \`sae-mixed\`
-          - **Pre-installed (All Disabled by Default — Zero RAM Overhead Until Enabled)**:
-            - \`relayd\` + \`luci-proto-relay\`, \`travelmate\`, \`WireGuard\`, \`AdGuardHome\` \`${AGH_VER}\` (pre-configured for \`192.168.8.1:3000\` with \`HaGeZi Light\` + \`GOMEMLIMIT=48MiB\` + optional \`CHN: AdRules\`), \`sing-box-tiny\`, \`ZeroTier\` (\`luci-app-zerotier\`), \`UPnP\`, \`MWAN3\`, \`Wi-Fi Schedule\`, \`Watchcat\`, \`nlbwmon\`, \`WoL\`, \`ttyd\`, \`SQM\`, \`DDNS\` (+Cloudflare), \`banIP\`, \`irqbalance\`, \`autoreboot\`
-          - **Bootloader Note**: Uses standard \`mediatek/filogic\` FIT (\`sysupgrade.itb\`, non-NMBM) compatible with \`ubootmod\` / Yuzhii FIT U-Boot.
+            - Wi-Fi: \`ea0326gmp_2.4GHz\` (\`HE20\`, \`auto\`) / \`ea0326gmp_5GHz\` (\`HE160\`, ch \`36\` + ETSI DFS ~60s CAC), \`sae-mixed\`
+          - **Pre-installed (Statically Disabled in RootFS — Zero RAM Overhead Until Enabled)**:
+            - \`relayd\` + \`luci-proto-relay\`, \`WireGuard\`, \`AdGuardHome\` \`${AGH_VER}\` (\`HaGeZi Light\` + \`GOMEMLIMIT=48MiB\` + optional \`CHN: AdRules\`), \`sing-box-tiny\`, \`ZeroTier\` (\`luci-app-zerotier\`), \`UPnP\`, \`Watchcat\`, \`nlbwmon\`, \`WoL\`, \`ttyd\` (\`check_origin=1\`), \`DDNS\` (+Cloudflare), \`banIP\`, \`Wi-Fi Schedule\`, \`autoreboot\`
+          - **Bootloader Note**: Requires the standard **118.5 MiB non-NMBM FIT** layout (\`ubi @ 0x980000, size 0x7680000\`, matching official OpenWrt 25.12 & this release's \`preloader.bin\` + \`bl31-uboot.fip\`); NOT compatible with legacy 110 MiB / NMBM U-Boot layouts.
 
           ### SHA256
           \`\`\`

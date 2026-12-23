@@ -9,7 +9,7 @@ http:
   pprof:
     port: 6060
     enabled: false
-  address: 192.168.7.1:3000
+  address: 0.0.0.0:3000
   session_ttl: 30d
 users:
   - name: adguard
@@ -71,7 +71,7 @@ dns:
   cache_ttl_max: 0
   cache_ttl_min: 0
   cache_size: 4194304
-  ratelimit: 60
+  ratelimit: 0
   port: 5353
   aaaa_disabled: false
   anonymize_client_ip: false

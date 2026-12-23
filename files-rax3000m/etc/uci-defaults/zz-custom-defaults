@@ -1,14 +1,15 @@
 #!/bin/sh
 
 TARGET_VER=1
-CUR_VER="$(uci -q get system.custom_defaults.version 2>/dev/null || echo 0)"
+CUR_VER="$(uci -q get system.chasey_defaults.version 2>/dev/null || echo 0)"
 case "$CUR_VER" in
 	''|*[!0-9]*) CUR_VER=0 ;;
 esac
 
 # ==============================================================================
-# TIER 1: First-boot / firstboot factory-reset defaults ONLY (CUR_VER == 0)
-# Never runs again on sysupgrade with preserved settings, so user edits stay intact.
+# TIER 1: First-boot / firstboot factory-reset / cross-flavor migration ONLY
+# Uses dedicated sentinel system.chasey_defaults so upgrades from mt76/hanwckf
+# never falsely skip migration, while normal sysupgrade preserves user edits.
 # ==============================================================================
 if [ "$CUR_VER" -eq 0 ]; then
 	# 1. Default LAN IP: 192.168.7.1 (only change if still stock 192.168.1.1)
@@ -30,16 +31,20 @@ if [ "$CUR_VER" -eq 0 ]; then
 	uci add_list system.ntp.server='1.de.pool.ntp.org'
 	uci add_list system.ntp.server='2.de.pool.ntp.org'
 	uci add_list system.ntp.server='pool.ntp.org'
-	uci -q get system.@imm_init[0] >/dev/null || uci add system imm_init >/dev/null
-	uci set system.@imm_init[0].system_chn='1'
-	uci set system.@imm_init[0].lang='1'
 	uci commit system
 
 	uci set luci.main.lang='auto'
 	uci set luci.main.mediaurlbase='/luci-static/aether'
 	uci commit luci
 
-	# 3. Use MediaTek HNAT (turboacc) exclusively; keep fw4 flow_offloading off to avoid PPE conflict
+	# 3. Enable uHTTPd HTTPS (port 443) for luci-ssl-openssl
+	if ! uci -q get uhttpd.main.listen_https | grep -q '443'; then
+		uci add_list uhttpd.main.listen_https='0.0.0.0:443'
+		uci add_list uhttpd.main.listen_https='[::]:443'
+		uci commit uhttpd
+	fi
+
+	# 4. Use MediaTek HNAT (turboacc) exclusively; keep fw4 flow_offloading off to avoid PPE conflict
 	uci set firewall.@defaults[0].flow_offloading='0'
 	uci set firewall.@defaults[0].flow_offloading_hw='0'
 	uci commit firewall
@@ -48,74 +53,31 @@ if [ "$CUR_VER" -eq 0 ]; then
 	uci set turboacc.config.fastpath='mediatek_hnat'
 	uci commit turboacc
 
-	# 4. Default Wi-Fi config for mtwifi-cfg-ucode (DE country, HE20 on 2.4G + noscan=0, HE160 on 5G)
-	CUR_KEY_2G="$(uci -q get wireless.default_MT7981_1_1.key)"
-	CUR_KEY_5G="$(uci -q get wireless.default_MT7981_1_2.key)"
-	if [ ! -s /etc/config/wireless ] || { [ -z "$CUR_KEY_2G" ] && [ -z "$CUR_KEY_5G" ]; }; then
-		cat <<'EOF' > /etc/config/wireless
-config wifi-device 'MT7981_1_1'
-	option type 'mtwifi'
-	option phy 'ra0'
-	option band '2g'
-	option dbdc_main '1'
-	option channel 'auto'
-	option txpower '100'
-	option htmode 'HE20'
-	option country 'DE'
-	option mu_beamformer '1'
-	option noscan '0'
-	option serialize '1'
-
-config wifi-iface 'default_MT7981_1_1'
-	option device 'MT7981_1_1'
-	option network 'lan'
-	option mode 'ap'
-	option ssid 'rax3000m_2.4GHz'
-	option encryption 'sae-mixed'
-	option key '__WIFI_DEFAULT_KEY__'
-
-config wifi-device 'MT7981_1_2'
-	option type 'mtwifi'
-	option phy 'rax0'
-	option band '5g'
-	option dbdc_main '0'
-	option channel 'auto'
-	option txpower '100'
-	option htmode 'HE160'
-	option country 'DE'
-	option mu_beamformer '1'
-	option noscan '1'
-	option serialize '1'
-
-config wifi-iface 'default_MT7981_1_2'
-	option device 'MT7981_1_2'
-	option network 'lan'
-	option mode 'ap'
-	option ssid 'rax3000m_5GHz'
-	option encryption 'sae-mixed'
-	option key '__WIFI_DEFAULT_KEY__'
-EOF
-		chmod 0600 /etc/config/wireless
+	# 5. Wireless guard: /etc/config/wireless is pre-staged in /rom to eliminate 10-mtwifi-detect race;
+	#    re-seed from /rom only if migrating from non-mtwifi (e.g. mt76 mac80211) or legacy 21.02 schema
+	if [ "$(uci -q get wireless.MT7981_1_1.type)" != "mtwifi" ] || [ -z "$(uci -q get wireless.MT7981_1_1.phy)" ]; then
+		if [ -f /rom/etc/config/wireless ]; then
+			cp -f /rom/etc/config/wireless /etc/config/wireless
+			chmod 0600 /etc/config/wireless
+		fi
 	fi
 
-	# 5. Disable optional services by default & scrub active-by-default traps
-	for svc in ksmbd miniupnpd mwan3 travelmate watchcat nlbwmon etherwake ttyd sqm ddns wifi_schedule banip irqbalance tailscale eqos autoreboot; do
+	# 6. Disable optional services by default (defense-in-depth alongside build-time DISABLED_SERVICES)
+	#    and scrub active-by-default / CSWSH traps
+	for svc in sing-box ksmbd wsdd2 miniupnpd watchcat nlbwmon etherwake ttyd ddns wifi_schedule banip tailscale eqos autoreboot; do
 		[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable
 	done
 	if uci -q get watchcat.@watchcat[0] >/dev/null; then
 		uci -q delete watchcat.@watchcat[0]
 		uci commit watchcat
 	fi
-	if uci -q get mwan3.wan >/dev/null; then
-		uci set mwan3.wan.enabled='0'
-		uci commit mwan3
-	fi
 	if uci -q get ttyd.@ttyd[0] >/dev/null; then
 		uci set ttyd.@ttyd[0].enable='0'
+		uci set ttyd.@ttyd[0].check_origin='1'
 		uci commit ttyd
 	fi
 
-	# 6. Default AdGuardHome setup (enabled by default on RAX3000M, dnsmasq cachesize=0)
+	# 7. Default AdGuardHome setup (enabled by default on RAX3000M, dnsmasq cachesize=0)
 	if [ ! -f /etc/adguardhome.yaml ] && [ -f /usr/share/adguardhome/adguardhome.default.yaml ]; then
 		cp /usr/share/adguardhome/adguardhome.default.yaml /etc/adguardhome.yaml
 		chmod 0600 /etc/adguardhome.yaml
@@ -140,8 +102,8 @@ fi
 # TIER 2: Record applied schema version (persisted across sysupgrade, wiped on firstboot)
 # ==============================================================================
 if [ "$CUR_VER" -lt "$TARGET_VER" ]; then
-	uci set system.custom_defaults=defaults_state
-	uci set system.custom_defaults.version="$TARGET_VER"
+	uci set system.chasey_defaults=defaults_state
+	uci set system.chasey_defaults.version="$TARGET_VER"
 	uci commit system
 fi
 
