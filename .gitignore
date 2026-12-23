@@ -1,0 +1,11 @@
+*.bin
+*.itb
+*.fip
+*.img
+*.tar.gz
+*.tar.zst
+*.apk
+release_out/
+openwrt/
+.DS_Store
+Thumbs.db

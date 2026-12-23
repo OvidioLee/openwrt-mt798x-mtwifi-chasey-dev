@@ -1,0 +1,17 @@
+#!/bin/sh
+# AdGuardHome keeps its filter lists in RAM (/var/adguardhome). After a reboot it
+# starts before the uplink is up, the downloads fail, and blocking stays off until
+# the next update (24h). When uplink comes up and no list is present, restart once.
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in wan|wan6|wwan|trm_wwan*) ;; *) exit 0 ;; esac
+[ "$(uci -q get adguardhome.config.enabled)" = "1" ] || exit 0
+(
+	sleep 15
+	lock -n /var/lock/adguardhome-filters.lock || exit 0
+	dir=/var/adguardhome/data/filters
+	if ! ls "$dir"/*.txt >/dev/null 2>&1; then
+		logger -t adguardhome-filters "uplink ($INTERFACE) up and no filter lists in $dir; restarting AdGuardHome"
+		/etc/init.d/adguardhome restart
+	fi
+	lock -u /var/lock/adguardhome-filters.lock
+) >/dev/null 2>&1 &

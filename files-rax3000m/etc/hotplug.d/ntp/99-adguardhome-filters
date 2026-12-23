@@ -1,0 +1,14 @@
+#!/bin/sh
+# Routers without RTC batteries may bring WAN up before NTP steps the clock, causing
+# HTTPS filter list downloads to fail x509 validation. Re-trigger once NTP syncs.
+case "$ACTION" in stratum|step) ;; *) exit 0 ;; esac
+[ "$(uci -q get adguardhome.config.enabled)" = "1" ] || exit 0
+(
+	lock -n /var/lock/adguardhome-filters.lock || exit 0
+	dir=/var/adguardhome/data/filters
+	if ! ls "$dir"/*.txt >/dev/null 2>&1; then
+		logger -t adguardhome-filters "NTP synced ($ACTION) and no filter lists in $dir; restarting AdGuardHome"
+		/etc/init.d/adguardhome restart
+	fi
+	lock -u /var/lock/adguardhome-filters.lock
+) >/dev/null 2>&1 &
